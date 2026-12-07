@@ -231,20 +231,20 @@ class TestAutoPhoto(unittest.TestCase):
         st.update({"print": {"gcode_state": "FINISH", "mc_percent": 100}}, T0)
         self.assertEqual(self.take(st), 1)                     # finish photo
 
-    def test_long_print_every_15_minutes(self):
+    def test_long_print_every_5_percent(self):
         st = self.start(300)
-        self.assertEqual(st.ap_mode, "time")
-        self.assertEqual(self.take(st), 1)
-        st.update({"print": {"mc_percent": 20}}, T0)
-        self.assertEqual(self.take(st), 0)                     # no % photos for long prints
-        st.tick(T0 + timedelta(minutes=10))
+        self.assertEqual(st.ap_step, 5)
+        self.assertEqual(self.take(st), 1)                     # first layer
+        st.update({"print": {"mc_percent": 4}}, T0)
         self.assertEqual(self.take(st), 0)
-        st.tick(T0 + timedelta(minutes=15))
+        st.update({"print": {"mc_percent": 5}}, T0)
         self.assertEqual(self.take(st), 1)
-        st.tick(T0 + timedelta(minutes=25))
+        st.update({"print": {"mc_percent": 7}}, T0)
         self.assertEqual(self.take(st), 0)
-        st.tick(T0 + timedelta(minutes=31))
+        st.update({"print": {"mc_percent": 12}}, T0)           # jump over a step: one photo
         self.assertEqual(self.take(st), 1)
+        st.tick(T0 + timedelta(minutes=60))                    # no photos by time any more
+        self.assertEqual(self.take(st), 0)
 
     def test_no_photos_while_paused_but_photo_on_pause(self):
         st = self.start(300)
@@ -271,17 +271,17 @@ class TestAutoPhoto(unittest.TestCase):
         st.connected = True
         st.update({"print": {"gcode_state": "RUNNING", "layer_num": 30, "mc_percent": 50,
                              "mc_remaining_time": 200}}, T0)
-        self.assertEqual(st.ap_mode, "time")                   # 400 min total
+        self.assertEqual(st.ap_step, 5)                        # 400 min total
         self.assertEqual(self.take(st), 0)
 
     def test_status_and_toggle_command(self):
         st = self.start(300)
-        self.assertIn("Auto photo: every 15 min", st.status_text(T0))
+        self.assertIn("Auto photo: every 5%", st.status_text(T0))
         h = pw.CommandHandler(st, lambda p: True, lambda: b"")
         self.assertIn("off", h.handle("/autofoto")[0])
         self.assertEqual(len(st.photo_queue), 0)
         self.assertIn("Auto photo: off", st.status_text(T0))
-        self.assertIn("every 15 min", h.handle("/autophoto")[0])
+        self.assertIn("every 5% for prints over 2 h", h.handle("/autophoto")[0])
 
 
 class TestSpeedAndStatus(unittest.TestCase):
@@ -650,6 +650,223 @@ class TestViewers(unittest.TestCase):
     def test_broken_file_is_ignored(self):
         self.path.write_text("not json")
         self.assertEqual(pw.Viewers("1000", self.path).ids(), [])
+
+
+def gcode_3mf(gcode, plate="Metadata/plate_1.gcode"):
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(plate, gcode)
+    return buf.getvalue()
+
+
+GCODE = """M73 P0 R120
+M400 U1
+; layer num/total_layer_count: 1/26
+M73 P1 R118
+; layer num/total_layer_count: 16/26
+M73 P46 R66
+; layer num/total_layer_count: 17/26
+M400 U1
+M73 P48 R62
+; layer num/total_layer_count: 20/26
+M73 L20
+M601
+"""
+
+
+class TestPlannedPauses(unittest.TestCase):
+    def running(self, layer=12, rem=100, lang="en"):
+        st = fresh(lang)
+        st.update({"print": {"gcode_state": "RUNNING", "subtask_name": "key", "gcode_file": "key.gcode.3mf",
+                             "layer_num": layer, "total_layer_num": 26, "mc_remaining_time": rem}}, T0)
+        return st
+
+    def test_scan(self):
+        # the pause in the start G-code (before layer 1) is ignored
+        self.assertEqual(pw.scan_pauses(GCODE.splitlines()), [(17, 66), (20, 62)])
+
+    def test_from_3mf_and_file_match(self):
+        self.assertEqual(pw.pauses_from_3mf(gcode_3mf(GCODE)), [(17, 66), (20, 62)])
+        names = ["/a.gcode.3mf", "/key.gcode.3mf", "/timelapse"]
+        self.assertEqual(pw.job_3mf_name(names, {"subtask_name": "key"}), "key.gcode.3mf")
+        self.assertIsNone(pw.job_3mf_name(names, {"subtask_name": "nope"}))
+
+    def test_eta_uses_remaining_time_not_printer_clock(self):
+        st = self.running(layer=12, rem=111)
+        st.set_pauses(st.job_key(), [(17, 66)], T0)
+        self.assertEqual(st.next_pause(T0)[:3], (17, 45, "21:45"))
+        self.assertIn("Next pause: layer 17 → ~21:45 (in 45 min)", st.status_text(T0))
+
+    def test_first_layer_message_includes_pause(self):
+        st = fresh()
+        st.update({"print": {"gcode_state": "RUNNING", "subtask_name": "k", "layer_num": 1,
+                             "mc_remaining_time": 120}}, T0)
+        st.set_pauses(st.job_key(), [(17, 66), (20, 62)], T0)
+        m = st.update({"print": {"layer_num": 2, "mc_remaining_time": 118}}, T0)
+        self.assertIn("Planned pause: layer 17 → ~21:52 (in 52 min)", m[0])
+        self.assertIn("+1 more", m[0])
+
+    def test_pauses_read_after_first_layer_get_own_message(self):
+        st = self.running(layer=12, rem=111)
+        m = st.set_pauses(st.job_key(), [(17, 66)], T0)
+        self.assertIn("Planned pause in key: layer 17", m[0])
+        self.assertEqual(st.set_pauses("other|job", [(5, 1)], T0), [])   # stale job: ignored
+
+    def test_reminder_once_5_min_before(self):
+        st = self.running(layer=16, rem=75)
+        st.set_pauses(st.job_key(), [(17, 66)], T0)
+        self.assertEqual(st.tick(T0), [])                       # 9 min left
+        st.update({"print": {"mc_remaining_time": 70}}, T0)
+        m = st.tick(T0)                                          # 4 min left
+        self.assertEqual(len(m), 1)
+        self.assertIn("Planned pause in ~4 min", m[0])
+        self.assertEqual(st.tick(T0), [])
+
+    def test_planned_pause_is_not_an_error(self):
+        st = self.running(layer=16, rem=66)
+        m = st.update({"print": {"gcode_state": "PAUSE", "layer_num": 17, "print_error": 0x03008013}}, T0)
+        self.assertIn("Planned pause (from the slicer)", m[0])
+        self.assertNotIn("0300", m[0])
+        self.assertIn("Planned pause", st.status_text(T0))
+        self.assertNotIn("Error code", st.status_text(T0))
+        m = st.update({"print": {"gcode_state": "RUNNING"}}, T0)
+        self.assertEqual(len(m), 1)                             # just "resumed", no error message
+        self.assertIn("resumed", m[0])
+
+    def test_runout_hint(self):
+        st = self.running()
+        m = st.update({"print": {"gcode_state": "PAUSE", "print_error": 0x03008004}}, T0)
+        self.assertIn("0300 8004", m[0])
+        self.assertIn("spool is stuck", m[0])
+
+    def test_new_print_clears_pauses(self):
+        st = self.running(layer=12, rem=111)
+        st.set_pauses(st.job_key(), [(17, 66)], T0)
+        st.update({"print": {"gcode_state": "FINISH"}}, T0)
+        st.update({"print": {"gcode_state": "PREPARE", "subtask_name": "next"}}, T0)
+        self.assertEqual(st.pauses, [])
+        self.assertIsNone(st.pauses_key)
+
+    def test_latvian(self):
+        st = self.running(lang="lv", layer=12, rem=111)
+        st.set_pauses(st.job_key(), [(17, 66)], T0)
+        self.assertIn("Nākamā pauze: slānis 17", st.status_text(T0))
+
+
+class TestVideoLog(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "seen.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_new_video_is_newest_even_with_older_printer_date(self):
+        log = pw.VideoLog(self.path)
+        old = [("video_2026-05-25_18-29-14.avi", 1), ("video_2026-05-18_03-15-35.avi", 2)]
+        self.assertEqual(log.order(old, T0)[0][0], "video_2026-05-25_18-29-14.avi")   # first run: by name
+        new = old + [("video_2026-03-16_21-48-15.avi", 3)]      # printer clock jumped back
+        got = pw.VideoLog(self.path).order(new, T0 + timedelta(hours=5), job="Sarah")
+        self.assertEqual(got[0][0], "video_2026-03-16_21-48-15.avi")
+        self.assertEqual(pw.VideoLog(self.path).job_of("video_2026-03-16_21-48-15.avi"), "Sarah")
+
+    def test_no_job_guess_when_several_new(self):
+        log = pw.VideoLog(self.path)
+        log.order([("a.avi", 1)], T0)
+        log.order([("a.avi", 1), ("b.avi", 1), ("c.avi", 1)], T0 + timedelta(hours=1), job="X")
+        self.assertEqual(log.job_of("b.avi"), "")
+
+    def test_handler_caption_from_log(self):
+        st = fresh()
+        st.update({"print": {"gcode_state": "FINISH", "subtask_name": "Sarah"}}, T0)
+        files = FakeFiles([("video_2026-05-25_18-29-14.avi", 1000)])
+        h = pw.CommandHandler(st, lambda p: True, lambda: b"", files)
+        h.video_log = pw.VideoLog(self.path)
+        h.video_log.order(files.items, T0)
+        files.items = files.items + [("video_2026-03-16_21-48-15.avi", 2000)]
+        st.print_had_timelapse = True
+        text, att = h.handle("/timelapse")
+        self.assertEqual(files.got[-1], "video_2026-03-16_21-48-15.avi")
+        self.assertIn("Sarah", text)
+        text, att = h.handle("/timelapse2")
+        self.assertNotIn("Sarah", text)
+
+
+class TestWatchdog(unittest.TestCase):
+    def test_pushall_then_reconnect(self):
+        w = pw.Watchdog()
+        self.assertIsNone(w.check(None, 0))
+        self.assertIsNone(w.check(30, 0))
+        self.assertEqual(w.check(95, 100), "pushall")
+        self.assertIsNone(w.check(120, 125))                 # pushall only once
+        self.assertEqual(w.check(185, 190), "reconnect")
+        self.assertIsNone(w.check(250, 255))
+        self.assertEqual(w.check(380, 375), "reconnect")     # again after another 3 min
+        self.assertIsNone(w.check(2, 380))                   # data again: reset
+        self.assertEqual(w.check(95, 500), "pushall")
+
+    def test_status_warns_about_old_data(self):
+        st = fresh()
+        st.update({"print": {"gcode_state": "RUNNING", "subtask_name": "pot", "mc_percent": 81,
+                             "layer_num": 502, "mc_remaining_time": 166}}, T0)
+        self.assertNotIn("No data", st.status_text(T0 + timedelta(seconds=60)))
+        text = st.status_text(T0 + timedelta(hours=3))
+        self.assertIn("No data from the printer since 21:00 (3 h 00 min ago)", text)
+
+    def test_offline_alert_not_reset_by_repeated_disconnects(self):
+        st = fresh()
+        st.update({"print": {"gcode_state": "RUNNING", "subtask_name": "pot"}}, T0)
+        st.on_disconnect(T0)
+        st.on_disconnect(T0 + timedelta(minutes=3))          # watchdog reconnect attempt
+        m = st.tick(T0 + timedelta(minutes=5, seconds=1))
+        self.assertEqual(len(m), 1)
+        self.assertIn("unreachable", m[0])
+
+    def test_photo_retry_once_then_hint(self):
+        st = fresh()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionResetError(54, "Connection reset by peer")
+            return b"\xff\xd8x\xff\xd9"
+        h = pw.CommandHandler(st, lambda p: True, flaky)
+        h.sleep = lambda s: None
+        text, img = h.handle("/photo")
+        self.assertEqual(img[:2], b"\xff\xd8")
+        self.assertEqual(len(calls), 2)
+
+        def busy():
+            raise ConnectionResetError(54, "Connection reset by peer")
+        h = pw.CommandHandler(st, lambda p: True, busy)
+        h.sleep = lambda s: None
+        text, img = h.handle("/photo")
+        self.assertIsNone(img)
+        self.assertIn("one viewer at a time", text)
+
+
+class TestCameraHealth(unittest.TestCase):
+    def test_one_alert_then_recovery(self):
+        c = pw.CameraHealth(pw.Lang("en"))
+        err = "📷 Could not get an image: _ssl.c:1112: The handshake operation timed out"
+        self.assertEqual(c.failed(err, T0), [])                                  # one failure: quiet
+        m = c.failed(err, T0 + timedelta(minutes=46))
+        self.assertEqual(len(m), 1)
+        self.assertIn("not answering since 21:00 (2 automatic photos failed)", m[0])
+        self.assertIn("handshake operation timed out", m[0])
+        self.assertNotIn("📷 Could", m[0])
+        self.assertEqual(c.failed(err, T0 + timedelta(hours=2)), [])            # no spam
+        m = c.worked(T0 + timedelta(hours=7, minutes=14))
+        self.assertEqual(m, ["📷 The camera works again (not answering 21:00–04:14)."])
+        self.assertEqual(c.worked(T0 + timedelta(hours=8)), [])
+
+    def test_single_failure_then_ok_is_silent(self):
+        c = pw.CameraHealth(pw.Lang("lv"))
+        c.failed("x", T0)
+        self.assertEqual(c.worked(T0), [])
+        self.assertEqual(c.failed("x", T0), [])                                 # counter was reset
 
 
 class TestConfig(unittest.TestCase):

@@ -3,7 +3,7 @@
 Telegram paziņojumi, kameras attēli un attālināta vadība Bambu Lab P1/A1 printeriem **LAN-only režīmā**.
 Bez Bambu mākoņa un bez Home Assistant: dators sazinās ar printeri vietējā tīklā un sūta ziņas uz **tavu** Telegram botu.
 
-> Publiska beta versija (v0.4.0-beta). Pārbaudīts ar **P1S**. Nav saistīts ar Bambu Lab.
+> Publiska beta versija (v0.4.2-beta). Pārbaudīts ar **P1S**. Nav saistīts ar Bambu Lab.
 
 Pilna dokumentācija angliski: [README.md](README.md)
 
@@ -27,7 +27,7 @@ Chat ID vednis noteiks automātiski, kad botā nospiedīsi **Start**.
 
 `/p1s` stāvoklis · `/foto` kameras attēls · `/gaisma` gaisma · `/autofoto` auto foto ieslēgt / izslēgt · `/atrums` ātrums (`/atrums 1`–`4`) · `/video` pēdējais timelapse video (`/videos` saraksts) · `/pauze` · `/turpinat` · `/stop` (apstiprina ar `/stopja`) · `/help`
 
-**Auto foto:** pie pirmā slāņa, tad ik 15 min (drukām virs 2 h) vai ik 10 % (īsākām), kā arī pie pauzes, kļūdas un beigām.
+**Auto foto:** pie pirmā slāņa, tad ik 5 % (drukām virs 2 h) vai ik 10 % (īsākām), kā arī pie pauzes, kļūdas un beigām.
 
 Darbojas arī angļu nosaukumi (`/status`, `/photo`, `/light` ...).
 
@@ -45,6 +45,14 @@ Kā pievienot:
 
 `/skatitaji` rāda sarakstu un noņemšanas komandas (`/nonemt1`). Līdz 10 skatītājiem. Der arī Telegram **grupa**.
 Skatītāji glabājas `viewers.json` (nevis `config.json`).
+
+## Plānotās pauzes
+
+Ja Orca Slicer vai Bambu Studio pievieno pauzi (piem., magnētiem), PrintWatch drukas sākumā nolasa failu
+no SD kartes un pasaka, kad pauze būs: `⏸ Plānota pauze: slānis 17 → ~20:21 (pēc 45 min)`.
+- `/p1s` rāda nākamo pauzi, un **5 min pirms** tās atnāk atgādinājums.
+- Pauzes ziņā vairs nav "kļūdas koda", bet "Plānota pauze (no slaisera)".
+- Laiks tiek rēķināts no printera atlikušā laika, nevis no printera pulksteņa (LAN-only režīmā tas ir nepareizs).
 
 ## Palīdzība: AMS lietotāji
 

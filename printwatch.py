@@ -23,6 +23,8 @@ import io
 import shutil
 import subprocess
 import tempfile
+import threading
+import zipfile
 import html
 import json
 import re
@@ -36,7 +38,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "0.4.0-beta"
+__version__ = "0.4.2-beta"
 
 # Harmless warnings on macOS system Python (LibreSSL) and paho-mqtt 2.x
 warnings.filterwarnings("ignore", message=".*OpenSSL 1.1.1.*")
@@ -53,15 +55,24 @@ except (AttributeError, ValueError):
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
 VIEWERS_PATH = Path(__file__).with_name("viewers.json")   # view-only users, managed from Telegram
+VIDEO_LOG_PATH = Path(__file__).with_name("timelapse_seen.json")   # when PrintWatch first saw each video
 ACTIVE = {"PREPARE", "RUNNING", "PAUSE"}
 CANCELLED = 0x0300400C   # Bambu print_error code for "print was cancelled" (stop from screen, app or bot)
+PLANNED_PAUSE = 0x03008013   # pause from the G-code ("Add pause" in the slicer)
+FILAMENT_RUNOUT = 0x03008004  # external spool: filament ran out, or the spool got stuck
+PAUSE_REMIND_MIN = 5         # reminder this many minutes before a planned pause
+QUIET_PUSHALL_SEC = 90       # no printer report for this long: ask for the full state
+QUIET_RECONNECT_SEC = 180    # still nothing: rebuild the MQTT connection
+STALE_STATUS_SEC = 120       # /status warns that the data is old
+PHOTO_RETRY_SEC = 3          # camera dropped the connection: try once more after this
+CAMERA_ALERT_AFTER = 2       # this many failed auto photos in a row: tell the owner (once)
 DONE = {"IDLE", "FINISH", "FAILED"}
 OFFLINE_ALERT_SEC = 5 * 60
 STOP_CONFIRM_SEC = 60
 LIGHT_SETTLE_SEC = 3   # wait after toggling the light before taking a photo
 VIEWER_LIGHT_COOLDOWN = 120   # a viewer's /photo may switch the light on at most once per 2 min
-AUTO_PHOTO_LONG_MIN = 120   # prints expected to take longer get a photo every AUTO_PHOTO_EVERY_MIN
-AUTO_PHOTO_EVERY_MIN = 15
+AUTO_PHOTO_LONG_MIN = 120   # prints expected to take longer get a photo every AUTO_PHOTO_LONG_PCT
+AUTO_PHOTO_LONG_PCT = 5     # long prints: every 5 % of progress (about 20 photos per print)
 AUTO_PHOTO_EVERY_PCT = 10   # shorter prints get a photo every N % of progress
 SPEED_NAMES = {1: "Silent", 2: "Standard", 3: "Sport", 4: "Ludicrous"}   # Bambu speed levels (spd_lvl)
 SPEED_PCT = {1: 50, 2: 100, 3: 124, 4: 166}
@@ -124,6 +135,15 @@ TEXT = {
         "photo_stale": "\n(⚠️ the camera returned only an older frame, the image may not be current)",
         "photo_fail": "📷 Could not get an image: {err}\nCheck that the printer camera is enabled "
                       "and this computer is on the same network.",
+        "photo_busy": "📷 The camera refused the connection twice: {err}\nThe P1S camera serves one "
+                      "viewer at a time: close the camera view in Bambu Studio / Orca (Device tab) or "
+                      "Bambu Handy and try again.",
+        "cam_down": "📷 The camera is not answering since {clock} ({n} automatic photos failed): {err}\n"
+                    "Usually another app is showing the camera: close the camera view in Bambu Studio / "
+                    "Orca (Device tab) or Bambu Handy. The print and its timelapse are not affected.",
+        "cam_up": "📷 The camera works again (not answering {clock}–{now}).",
+        "st_stale": "⚠️ No data from the printer since {clock} ({dur} ago): the values below may be old. "
+                    "PrintWatch is reconnecting.",
         "light_on": "💡 Light: turning on", "light_off": "💡 Light: turning off",
         "no_conn": "No connection to the printer.",
         "pause_no": "Can't pause: printer is {state}.",
@@ -184,9 +204,17 @@ TEXT = {
         "st_auto": "Auto photo: {v}",
         "auto_time": "every {m} min", "auto_pct": "every {p}%",
         "auto_wait": "from the first layer", "auto_state_off": "off",
-        "auto_on": "🔁 Auto photo on: every {m} min for prints over {h} h, every {p}% for shorter ones.",
+        "auto_on": "🔁 Auto photo on: every {m}% for prints over {h} h, every {p}% for shorter ones.",
         "auto_off": "🔁 Auto photo off. Turn it on again with {cmd}.",
         "photo_dark_viewer": "\n(light is off, image may be dark)",
+        "pause_plan": "\n⏸ Planned pause: layer {layer} → ~{clock}{day} (in {dur})",
+        "pause_plan_msg": "⏸ Planned pause in {name}: layer {layer} → ~{clock}{day} (in {dur})",
+        "pause_more": "\n(+{n} more planned pauses later)",
+        "pause_soon": "⏰ Planned pause in ~{dur}: {name}, layer {layer} (~{clock}).",
+        "paused_planned": "⏸ Planned pause (from the slicer): {name} ({progress})",
+        "runout_hint": "\n(filament ran out or the spool is stuck)",
+        "st_planned_pause": "Planned pause (from the slicer)",
+        "st_next_pause": "Next pause: layer {layer} → ~{clock}{day} (in {dur})",
         "photo_lit_viewer": "\n(light switched on for this photo, then off again)",
         "photo_light_wait": "\n(next photo with light in {s} s)",
         "viewer_help": ("<b>PrintWatch LAN (view only)</b>\n"
@@ -258,6 +286,15 @@ TEXT = {
         "photo_stale": "\n(⚠️ kamera atdeva tikai vecāku kadru, attēls var nebūt aktuāls)",
         "photo_fail": "📷 Neizdevās iegūt attēlu: {err}\nPārbaudi, vai printera kamera ir ieslēgta "
                       "un dators ir tajā pašā tīklā.",
+        "photo_busy": "📷 Kamera divreiz atteica savienojumu: {err}\nP1S kamera vienlaikus apkalpo tikai "
+                      "vienu skatītāju: aizver kameras skatu Bambu Studio / Orca (Device cilne) vai "
+                      "Bambu Handy un mēģini vēlreiz.",
+        "cam_down": "📷 Kamera neatbild kopš {clock} ({n} auto foto neizdevās): {err}\n"
+                    "Parasti kameru rāda cita programma: aizver kameras skatu Bambu Studio / Orca "
+                    "(Device cilne) vai Bambu Handy. Drukai un timelapse tas netraucē.",
+        "cam_up": "📷 Kamera atkal strādā (neatbildēja {clock}–{now}).",
+        "st_stale": "⚠️ No printera nav datu kopš {clock} ({dur}): zemāk esošās vērtības var būt vecas. "
+                    "PrintWatch atjauno savienojumu.",
         "light_on": "💡 Gaisma: ieslēdzu", "light_off": "💡 Gaisma: izslēdzu",
         "no_conn": "Nav savienojuma ar printeri.",
         "pause_no": "Pauze nav iespējama: printeris {state}.",
@@ -316,9 +353,17 @@ TEXT = {
         "st_auto": "Auto foto: {v}",
         "auto_time": "ik {m} min", "auto_pct": "ik {p}%",
         "auto_wait": "no pirmā slāņa", "auto_state_off": "izslēgts",
-        "auto_on": "🔁 Auto foto ieslēgts: ik {m} min drukām virs {h} h, ik {p}% īsākām.",
+        "auto_on": "🔁 Auto foto ieslēgts: ik {m}% drukām virs {h} h, ik {p}% īsākām.",
         "auto_off": "🔁 Auto foto izslēgts. Ieslēgt atkal: {cmd}.",
         "photo_dark_viewer": "\n(gaisma izslēgta, attēls var būt tumšs)",
+        "pause_plan": "\n⏸ Plānota pauze: slānis {layer} → ~{clock}{day} (pēc {dur})",
+        "pause_plan_msg": "⏸ Plānota pauze drukā {name}: slānis {layer} → ~{clock}{day} (pēc {dur})",
+        "pause_more": "\n(+{n} vēl plānotas pauzes vēlāk)",
+        "pause_soon": "⏰ Plānota pauze pēc ~{dur}: {name}, slānis {layer} (~{clock}).",
+        "paused_planned": "⏸ Plānota pauze (no slaisera): {name} ({progress})",
+        "runout_hint": "\n(filaments beidzies vai spole iestrēgusi)",
+        "st_planned_pause": "Plānota pauze (no slaisera)",
+        "st_next_pause": "Nākamā pauze: slānis {layer} → ~{clock}{day} (pēc {dur})",
         "photo_lit_viewer": "\n(gaisma uz brīdi ieslēgta šim foto un atkal izslēgta)",
         "photo_light_wait": "\n(nākamais foto ar gaismu pēc {s} s)",
         "viewer_help": ("<b>PrintWatch LAN (tikai skatīšanās)</b>\n"
@@ -463,12 +508,63 @@ class PrinterState:
         self.offline_alerted = False
         self.remote_pause_at = None   # set when PrintWatch itself sends a pause command
         self.remote_stop_at = None    # set when PrintWatch itself sends a stop command
+        self.last_report_at = None    # computer time of the last printer report (watchdog, /status)
         self.print_had_timelapse = False   # timelapse was on during the last print (seen by PrintWatch)
         self.auto_photo = auto_photo
         self.photo_queue = deque()    # auto photo requests, sent by the main loop
-        self.ap_mode = None           # "time" (long print) or "pct" (short print), set at the first layer
+        self.ap_mode = None           # "pct" once set at the first layer (None = waiting)
         self.ap_last_at = None
         self.ap_next_pct = 0
+        self.ap_step = AUTO_PHOTO_EVERY_PCT   # % between photos: 10 for short prints, 5 for long ones
+        self.pauses = []              # planned pauses of this job: [(layer, gcode_minutes_left_at_pause)]
+        self.pauses_key = None        # job the pauses belong to (job_key()), None = not read yet
+        self.pause_reminded = set()
+
+    def job_key(self):
+        return f"{self.data.get('subtask_name') or ''}|{self.data.get('gcode_file') or ''}"
+
+    def set_pauses(self, key, pauses, now=None):
+        """Planned pauses read from the job's G-code (in a background thread). Returns messages:
+        if the first-layer message is already out, the next pause gets its own message."""
+        now = now or now_local()
+        if key != self.job_key():
+            return []
+        self.pauses = sorted((int(l), int(r)) for l, r in pauses if l and r is not None)
+        self.pauses_key = key
+        nxt = self.next_pause(now)
+        if nxt and self.first_layer_sent and self.state in ACTIVE:
+            layer, mins, clock, day = nxt
+            return [self.L("pause_plan_msg", name=self.job_name(), layer=layer, clock=clock, day=day,
+                           dur=fmt_minutes(mins)) + self._more_pauses(layer)]
+        return []
+
+    def next_pause(self, now):
+        """(layer, minutes_until, "HH:MM", day_suffix) of the next planned pause, or None.
+        Uses the printer's own remaining time, so the printer clock does not matter."""
+        try:
+            layer_now = int(self.data.get("layer_num") or 0)
+            rem_now = int(self.data.get("mc_remaining_time"))
+        except (TypeError, ValueError):
+            return None
+        for layer, rem in self.pauses:
+            if layer > layer_now:
+                mins = max(rem_now - rem, 0)
+                end = now + timedelta(minutes=mins)
+                days = (end.date() - now.date()).days
+                day = "" if days == 0 else self.L("tomorrow") if days == 1 else self.L("in_days", d=days)
+                return layer, mins, f"{end:%H:%M}", day
+        return None
+
+    def _more_pauses(self, layer):
+        n = sum(1 for l, _ in self.pauses if l > layer)
+        return self.L("pause_more", n=n) if n else ""
+
+    def pause_plan_text(self, now):
+        nxt = self.next_pause(now)
+        if not nxt:
+            return ""
+        layer, mins, clock, day = nxt
+        return self.L("pause_plan", layer=layer, clock=clock, day=day, dur=fmt_minutes(mins))
 
     def request_photo(self):
         if self.auto_photo:
@@ -483,9 +579,11 @@ class PrinterState:
         except (TypeError, ValueError):
             rem = 0
         total = rem * 100 / (100 - pct) if rem > 0 and pct < 100 else None
-        self.ap_mode = "pct" if total is not None and total <= AUTO_PHOTO_LONG_MIN else "time"
+        long_print = total is None or total > AUTO_PHOTO_LONG_MIN
+        self.ap_mode = "pct"
+        self.ap_step = AUTO_PHOTO_LONG_PCT if long_print else AUTO_PHOTO_EVERY_PCT
         self.ap_last_at = now
-        self.ap_next_pct = (pct // AUTO_PHOTO_EVERY_PCT + 1) * AUTO_PHOTO_EVERY_PCT
+        self.ap_next_pct = (pct // self.ap_step + 1) * self.ap_step
 
     def speed_text(self):
         try:
@@ -519,10 +617,8 @@ class PrinterState:
         L = self.L
         if not self.auto_photo:
             return L("auto_state_off")
-        if self.ap_mode == "time":
-            return L("auto_time", m=AUTO_PHOTO_EVERY_MIN)
         if self.ap_mode == "pct":
-            return L("auto_pct", p=AUTO_PHOTO_EVERY_PCT)
+            return L("auto_pct", p=self.ap_step)
         return L("auto_wait")
 
     def job_name(self):
@@ -557,6 +653,7 @@ class PrinterState:
         now = now or now_local()
         L = self.L
         msgs = []
+        self.last_report_at = now
         p = report.get("print") or {}
         if not p:
             return msgs
@@ -587,6 +684,8 @@ class PrinterState:
             self.last_error = 0
             self.ap_mode = None
             self.print_had_timelapse = False
+            self.pauses, self.pauses_key = [], None
+            self.pause_reminded = set()
             # like the layer count, the remaining time may still be from the previous job:
             # use it only if it arrived in this same report
             eta = self.eta(now) if "mc_remaining_time" in p else ""
@@ -605,9 +704,22 @@ class PrinterState:
         elif new == "PAUSE" and old != "PAUSE":
             err = int(self.data.get("print_error") or 0)
             hms = fmt_hms(self.data.get("hms"))
+            if err == PLANNED_PAUSE:     # "Add pause" from the slicer: not an error
+                msg = L("paused_planned", name=self.job_name(), progress=self.progress())
+                self.last_error = err
+                err = 0
+                hms = []
+                self.remote_pause_at = None
+                self.pause_reminded.add(int(self.data.get("layer_num") or 0))
+                msgs.append(msg)
+                self.request_photo()
+                self.state = new
+                return msgs
             msg = L("paused", name=self.job_name(), progress=self.progress())
             if err:
                 msg += L("error_code", code=fmt_error(err))
+                if err == FILAMENT_RUNOUT:
+                    msg += L("runout_hint")
                 self.last_error = err
             if hms:
                 msg += L("hms", codes=", ".join(hms))
@@ -651,21 +763,23 @@ class PrinterState:
         if (new == "RUNNING" and self.first_layer and not self.first_layer_sent
                 and int(self.data.get("layer_num") or 0) >= 2):
             self.first_layer_sent = True
-            msgs.append(L("first_layer", name=self.job_name()) + self.eta(now))
+            plan = self.pause_plan_text(now)
+            msgs.append(L("first_layer", name=self.job_name()) + self.eta(now)
+                        + (plan + self._more_pauses(self.next_pause(now)[0]) if plan else ""))
 
-        # automatic photos: one at the first layer, then every N min (long print) or N % (short)
+        # automatic photos: one at the first layer, then every 5 % (long print) or 10 % (short)
         if new == "RUNNING" and self.ap_mode is None and int(self.data.get("layer_num") or 0) >= 2:
             self._auto_photo_setup(now)
             self.request_photo()
         elif new == "RUNNING" and self.ap_mode == "pct":
             pct = int(self.data.get("mc_percent") or 0)
             if self.ap_next_pct <= pct < 100:
-                self.ap_next_pct = (pct // AUTO_PHOTO_EVERY_PCT + 1) * AUTO_PHOTO_EVERY_PCT
+                self.ap_next_pct = (pct // self.ap_step + 1) * self.ap_step
                 self.request_photo()
 
         if new == "RUNNING":
             err = int(self.data.get("print_error") or 0)
-            if err and err != self.last_error and err != CANCELLED:
+            if err and err != self.last_error and err not in (CANCELLED, PLANNED_PAUSE):
                 self.last_error = err
                 msgs.append(L("error_running", code=fmt_error(err), name=self.job_name()))
 
@@ -688,6 +802,9 @@ class PrinterState:
         state = d.get("gcode_state", "?")
         lines = [L("st_title", printer=self.printer, state=L.state(state))
                  + ("" if self.connected else L("st_conn_lost"))]
+        quiet = self.quiet_sec(now)
+        if quiet is not None and quiet >= STALE_STATUS_SEC:
+            lines.append(L("st_stale", clock=f"{self.last_report_at:%H:%M}", dur=fmt_minutes(quiet / 60)))
         if state in ACTIVE:
             lines.append(L("st_file", name=self.job_name()))
             if self.progress():
@@ -699,6 +816,10 @@ class PrinterState:
                                dur=fmt_minutes((now - self.started_at).total_seconds() / 60)))
             if self.speed_text():
                 lines.append(L("st_speed", v=self.speed_text()))
+            nxt = self.next_pause(now) if state != "PAUSE" else None
+            if nxt:
+                lines.append(L("st_next_pause", layer=nxt[0], clock=nxt[2], day=nxt[3],
+                               dur=fmt_minutes(nxt[1])))
             if not viewer:   # auto photos go to the owner only
                 lines.append(L("st_auto", v=self.auto_photo_text()))
         for key, cur, tgt in (("st_nozzle", "nozzle_temper", "nozzle_target_temper"),
@@ -726,9 +847,18 @@ class PrinterState:
         if light:
             lines.append(L("st_light", v=L("on") if light == "on" else L("off")))
         err = int(d.get("print_error") or 0)
-        if err:
+        if err == PLANNED_PAUSE:
+            if state == "PAUSE":
+                lines.append(L("st_planned_pause"))
+        elif err:
             lines.append(L("error_code", code=fmt_error(err)).strip())
         return "\n".join(lines)
+
+    def quiet_sec(self, now=None):
+        """Seconds since the last printer report, or None before the first one."""
+        if self.last_report_at is None:
+            return None
+        return ((now or now_local()) - self.last_report_at).total_seconds()
 
     def on_connect(self):
         msgs = [self.L("back_online", printer=self.printer)] if self.offline_alerted else []
@@ -738,22 +868,27 @@ class PrinterState:
         return msgs
 
     def on_disconnect(self, now=None):
+        if self.connected or self.disconnected_at is None:   # keep the first moment for the offline alert
+            self.disconnected_at = now or now_local()
         self.connected = False
-        self.disconnected_at = now or now_local()
 
     def tick(self, now=None):
         now = now or now_local()
-        if (self.auto_photo and self.connected and self.state == "RUNNING" and self.ap_mode == "time"
-                and (now - self.ap_last_at).total_seconds() >= AUTO_PHOTO_EVERY_MIN * 60):
-            self.ap_last_at = now
-            self.request_photo()
+        msgs = []
+        if self.connected and self.state == "RUNNING" and self.pauses:
+            nxt = self.next_pause(now)
+            if nxt and nxt[1] <= PAUSE_REMIND_MIN and nxt[0] not in self.pause_reminded:
+                layer, mins, clock, _ = nxt
+                self.pause_reminded.add(layer)
+                msgs.append(self.L("pause_soon", dur=fmt_minutes(max(mins, 1)), name=self.job_name(),
+                                   layer=layer, clock=clock))
         if (not self.connected and self.disconnected_at and not self.offline_alerted
                 and self.state in ACTIVE
                 and (now - self.disconnected_at).total_seconds() >= OFFLINE_ALERT_SEC):
             self.offline_alerted = True
-            return [self.L("offline", printer=self.printer, m=OFFLINE_ALERT_SEC // 60,
-                           name=self.job_name())]
-        return []
+            msgs.append(self.L("offline", printer=self.printer, m=OFFLINE_ALERT_SEC // 60,
+                               name=self.job_name()))
+        return msgs
 
 
 # ---------------------------------------------------------------------------
@@ -863,6 +998,96 @@ def pick_videos(names):
     return sorted((n for n in out if n.lower().endswith(VIDEO_EXT)), reverse=True)
 
 
+# Planned pauses in the G-code: "Add pause" in Orca / Bambu Studio writes M400 U1 at that layer.
+# Bambu G-code also has M73 P<percent> R<minutes left>, so the time until a pause is
+# (printer's remaining minutes now) - (minutes left at the pause), independent of the printer clock.
+RE_PAUSE = re.compile(r"^\s*(M400\s+U1|M601)\b", re.IGNORECASE)
+RE_LAYER = re.compile(r"^;\s*layer num/total_layer_count:\s*(\d+)", re.IGNORECASE)
+RE_M73L = re.compile(r"^M73\s+L(\d+)", re.IGNORECASE)
+RE_M73R = re.compile(r"^M73\s+P\d+\s+R(\d+)", re.IGNORECASE)
+
+
+def scan_pauses(lines):
+    """[(layer, minutes_left_at_pause)] for every pause command after the first layer starts."""
+    layer, rem, out = 0, None, []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        m = RE_LAYER.match(line) or RE_M73L.match(line)
+        if m:
+            layer = int(m.group(1))
+            continue
+        m = RE_M73R.match(line)
+        if m:
+            rem = int(m.group(1))
+            continue
+        if layer and RE_PAUSE.match(line) and (not out or out[-1][0] != layer):
+            out.append((layer, rem))
+    return out
+
+
+def job_3mf_name(names, job):
+    """The .gcode.3mf on the SD card that belongs to the current job (report data)."""
+    want = [job.get("subtask_name") or "", (job.get("gcode_file") or "").rsplit("/", 1)[-1]]
+    files = [str(n).rsplit("/", 1)[-1] for n in names if str(n).lower().endswith(".3mf")]
+    for w in want:
+        for f in files:
+            if w and (f == w or f.rsplit(".gcode.3mf", 1)[0] == w):
+                return f
+    return None
+
+
+def pauses_from_3mf(data, gcode_file=""):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        plates = sorted(n for n in z.namelist() if re.match(r"Metadata/plate_\d+\.gcode$", n))
+        want = re.search(r"plate_\d+\.gcode", gcode_file or "")
+        plate = next((n for n in plates if want and n.endswith(want.group(0))), plates[0] if plates else None)
+        if not plate:
+            return []
+        with z.open(plate) as g:
+            return scan_pauses(io.TextIOWrapper(g, encoding="utf-8", errors="ignore"))
+
+
+class VideoLog:
+    """When PrintWatch first saw each timelapse video, by the computer clock. The printer clock is not
+    synced in LAN-only mode (it jumps back after a power cut), so dates in video names can't order them.
+    Also remembers which print a video belongs to. Stored in timelapse_seen.json."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.seen = {}      # name -> {"t": iso time, "job": print name or ""}
+        self.lock = threading.Lock()
+        if path and Path(path).exists():
+            try:
+                raw = json.loads(Path(path).read_text(encoding="utf-8"))
+                self.seen = {str(k): {"t": str(v.get("t", "")), "job": str(v.get("job", ""))}
+                             for k, v in raw.items() if isinstance(v, dict)}
+            except (OSError, ValueError, AttributeError) as e:
+                print(f"Could not read {Path(path).name}: {e}")
+
+    def order(self, items, now=None, job=None):
+        """items [(name, size)] -> same items, newest first. job: print name for a single new video."""
+        now = now or now_local()
+        with self.lock:
+            first_run = not self.seen
+            new = [n for n, _ in items if n not in self.seen]
+            for n in new:
+                self.seen[n] = {"t": now.isoformat(timespec="seconds"), "job": ""}
+            if job and len(new) == 1 and not first_run:
+                self.seen[new[0]]["job"] = job
+            if new and self.path:
+                try:
+                    Path(self.path).write_text(json.dumps(self.seen, indent=1, ensure_ascii=False),
+                                               encoding="utf-8")
+                except OSError as e:
+                    print(f"Could not save {Path(self.path).name}: {e}")
+            return sorted(items, key=lambda it: (self.seen[it[0]]["t"], it[0]), reverse=True)
+
+    def job_of(self, name):
+        return (self.seen.get(name) or {}).get("job", "")
+
+
 class ImplicitFTPS(ftplib.FTP_TLS):
     """FTP over implicit TLS (port 990), as used by Bambu Lab printers in LAN mode.
     The data connection reuses the control connection's TLS session, which the printer requires."""
@@ -940,6 +1165,22 @@ class PrinterFiles:
                 ftp.quit()
             except ftplib.all_errors:
                 pass
+
+    def job_pauses(self, job):
+        """Planned pauses of the job that is printing (report data), read from its .gcode.3mf."""
+        ftp = self._open()
+        try:
+            f = job_3mf_name(self._names(ftp, "/"), job)
+            if not f:
+                return []
+            buf = io.BytesIO()
+            ftp.retrbinary(f"RETR /{f}", buf.write)
+        finally:
+            try:
+                ftp.quit()
+            except ftplib.all_errors:
+                pass
+        return pauses_from_3mf(buf.getvalue(), job.get("gcode_file") or "")
 
     def get_video(self, name):
         ftp = self._open()
@@ -1049,6 +1290,66 @@ class Viewers:
         return v
 
 
+class CameraHealth:
+    """Failed automatic photos used to show up only in the terminal (one night: 7 hours of them).
+    After CAMERA_ALERT_AFTER failures in a row the owner gets one message, and one more when
+    a photo works again."""
+
+    def __init__(self, lang):
+        self.L = lang
+        self.fails = 0
+        self.first_fail_at = None
+        self.alerted = False
+
+    def failed(self, err, now=None):
+        now = now or now_local()
+        self.fails += 1
+        if self.first_fail_at is None:
+            self.first_fail_at = now
+        if self.fails >= CAMERA_ALERT_AFTER and not self.alerted:
+            self.alerted = True
+            first = str(err).splitlines()[0] if err else ""
+            first = re.sub(r"^📷\s*", "", first)
+            return [self.L("cam_down", clock=f"{self.first_fail_at:%H:%M}", n=self.fails, err=first)]
+        return []
+
+    def worked(self, now=None):
+        now = now or now_local()
+        msgs = []
+        if self.alerted:
+            msgs.append(self.L("cam_up", clock=f"{self.first_fail_at:%H:%M}", now=f"{now:%H:%M}"))
+        self.fails, self.first_fail_at, self.alerted = 0, None, False
+        return msgs
+
+
+class Watchdog:
+    """Notices a silent printer connection. The MQTT library can die quietly (seen: a corrupt
+    packet raised struct.error in paho's network thread): the bot kept answering with frozen data
+    and no finish message came. check() says what to do: None, "pushall" or "reconnect"."""
+
+    def __init__(self):
+        self.pushall_at = None
+        self.reconnect_at = None
+
+    def check(self, quiet, now_ts):
+        if quiet is None or quiet < QUIET_PUSHALL_SEC:
+            self.pushall_at = self.reconnect_at = None
+            return None
+        if quiet >= QUIET_RECONNECT_SEC:
+            if self.reconnect_at is None or now_ts - self.reconnect_at >= QUIET_RECONNECT_SEC:
+                self.reconnect_at = now_ts
+                return "reconnect"
+            return None
+        if self.pushall_at is None:
+            self.pushall_at = now_ts
+            return "pushall"
+        return None
+
+
+def job_known(st):
+    return st.job_name() != "?"
+
+
 class CommandHandler:
     """Telegram command logic. handle() returns (text, attachment): attachment is None,
     JPEG bytes (photo) or {"document": bytes, "filename": str} (video file)."""
@@ -1060,6 +1361,7 @@ class CommandHandler:
         self.files = files              # PrinterFiles-like: list_videos(), get_video(name)
         self.notify = lambda text: None # sends an interim message (e.g. "downloading...")
         self.viewers = None             # Viewers, or None when view-only users are not used
+        self.video_log = None           # VideoLog: video order by the computer clock
         self.send_to = lambda chat_id, text: None   # message to another chat (viewer welcome)
         self.convert = None             # convert(avi_bytes) -> mp4 bytes or None
         self.stop_pending_until = 0.0
@@ -1078,6 +1380,9 @@ class CommandHandler:
             items = self.files.list_videos()
         except Exception as e:
             return L("tl_fail", err=e), None
+        if self.video_log is not None:
+            job = self.st.job_name() if self.st.print_had_timelapse and job_known(self.st) else None
+            items = self.video_log.order(items, job=job)
         if not items:
             return L("tl_none"), None
         if arg == "list":
@@ -1106,11 +1411,10 @@ class CommandHandler:
             return L("tl_fail", err=e), None
         if not data:
             return L("tl_fail", err="empty file"), None
-        job = self.st.job_name()
-        if idx == 1 and job != "?" and self.st.print_had_timelapse:
-            caption = L("tl_caption", name=job)
-        else:
-            caption = L("tl_caption_n", n=idx)
+        job = self.video_log.job_of(name) if self.video_log is not None else ""
+        if not job and self.video_log is None and idx == 1 and self.st.print_had_timelapse:
+            job = self.st.job_name() if job_known(self.st) else ""
+        caption = L("tl_caption", name=job) if job else L("tl_caption_n", n=idx)
         if self.convert and name.lower().endswith(".avi"):
             mp4 = self.convert(data)
             if mp4 and len(mp4) <= TG_UPLOAD_LIMIT:
@@ -1193,7 +1497,15 @@ class CommandHandler:
             if wait > 0:
                 self.sleep(wait)    # let the light really change before the snapshot
             try:
-                res = self.grab_photo()
+                try:
+                    res = self.grab_photo()
+                except (ConnectionError, socket.timeout) as e:   # camera busy or hiccup: once more
+                    print(f"{datetime.now():%H:%M:%S} camera: {e}, retrying in {PHOTO_RETRY_SEC} s")
+                    self.sleep(PHOTO_RETRY_SEC)
+                    try:
+                        res = self.grab_photo()
+                    except (ConnectionError, socket.timeout) as e2:
+                        return L("photo_busy", err=e2), None
             except Exception as e:
                 return L("photo_fail", err=e), None
             finally:
@@ -1237,7 +1549,7 @@ class CommandHandler:
         if cmd == "autophoto":
             self.st.auto_photo = not self.st.auto_photo
             if self.st.auto_photo:
-                return L("auto_on", m=AUTO_PHOTO_EVERY_MIN, h=AUTO_PHOTO_LONG_MIN // 60,
+                return L("auto_on", m=AUTO_PHOTO_LONG_PCT, h=AUTO_PHOTO_LONG_MIN // 60,
                          p=AUTO_PHOTO_EVERY_PCT), None
             self.st.photo_queue.clear()
             return L("auto_off", cmd=L("cmd_auto")), None
@@ -1492,16 +1804,56 @@ def run():
                 for vid in viewers.ids():
                     bot.send(m, vid)
 
+    files = PrinterFiles(pr["ip"], pr["access_code"])
+    video_log = VideoLog(VIDEO_LOG_PATH)
+    busy = set()   # job keys being read in the background
+
+    def read_job(key, job):
+        """Background: note the videos already on the SD card, then read the job's planned pauses."""
+        try:
+            video_log.order(files.list_videos())
+        except Exception as e:
+            print(f"{datetime.now():%H:%M:%S} timelapse list: {e}")
+        try:
+            pauses = files.job_pauses(job)
+            if pauses:
+                print(f"{datetime.now():%H:%M:%S} planned pauses at layer "
+                      + ", ".join(str(l) for l, _ in pauses))
+            send(st.set_pauses(key, pauses))
+        except Exception as e:
+            print(f"{datetime.now():%H:%M:%S} could not read planned pauses: {e}")
+            st.pauses_key = key   # don't retry on every report
+        finally:
+            busy.discard(key)
+
+    def note_new_video(name):
+        """Shortly after a print ends: the new video on the SD card belongs to that print."""
+        try:
+            video_log.order(files.list_videos(), job=name)
+        except Exception as e:
+            print(f"{datetime.now():%H:%M:%S} timelapse list: {e}")
+
     def update(report):
         greeted = st.greeted
+        was = st.state
         msgs = st.update(report)
         if not greeted and st.greeted and msgs:   # "PrintWatch connected": owner only, no restart spam
             send(msgs[:1], owner_only=True)
             msgs = msgs[1:]
         send(msgs)
+        key = st.job_key()
+        if st.state in ACTIVE and st.pauses_key != key and key not in busy and key != "|":
+            busy.add(key)
+            threading.Thread(target=read_job, args=(key, dict(st.data)), daemon=True).start()
+        if (was in ACTIVE and st.state in ("FINISH", "FAILED") and st.print_had_timelapse
+                and job_known(st)):
+            t = threading.Timer(90, note_new_video, args=(st.job_name(),))
+            t.daemon = True
+            t.start()
 
     client = make_mqtt_client(pr)
     client.reconnect_delay_set(min_delay=5, max_delay=120)
+    watchdog = Watchdog()
 
     def on_connect(c, userdata, flags, rc):
         if rc != 0:
@@ -1532,7 +1884,8 @@ def run():
 
     handler = CommandHandler(st, publish,
                              lambda: grab_camera_jpeg(pr["ip"], pr["access_code"], with_info=True),
-                             PrinterFiles(pr["ip"], pr["access_code"]))
+                             files)
+    handler.video_log = video_log
     handler.notify = bot.send
     handler.viewers = viewers
     handler.viewer_light = viewer_light
@@ -1540,6 +1893,8 @@ def run():
     ffmpeg = find_ffmpeg()
     if ffmpeg:
         handler.convert = lambda data: avi_to_mp4(data, ffmpeg)
+
+    camera = CameraHealth(L)
 
     def send_auto_photo():
         if not st.photo_queue:
@@ -1552,14 +1907,45 @@ def run():
         if img:
             bot.send_photo(img, L("auto_prefix") + reply)
             print(f"{datetime.now():%H:%M:%S} → auto photo")
+            send(camera.worked(), owner_only=True)
         else:
             print(f"{datetime.now():%H:%M:%S} auto photo failed: {reply.splitlines()[0] if reply else ''}")
+            send(camera.failed(reply), owner_only=True)
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
     client.on_message = on_message
     client.connect_async(pr["ip"], 8883, keepalive=60)
-    client.loop_start()
+
+    def mqtt_loop():
+        """paho's network loop, restarted if the library itself crashes (instead of dying silently)."""
+        while True:
+            try:
+                client.loop_forever(retry_first_connection=True)
+            except Exception as e:
+                print(f"{datetime.now():%H:%M:%S} MQTT error ({type(e).__name__}: {e}), reconnecting...")
+                st.on_disconnect()
+            time.sleep(5)
+            try:
+                client.reconnect()
+            except Exception as e:
+                print(f"{datetime.now():%H:%M:%S} reconnect failed: {e}")
+
+    threading.Thread(target=mqtt_loop, daemon=True).start()
+
+    def watch():
+        action = watchdog.check(st.quiet_sec(), time.time())
+        if action == "pushall" and st.connected:
+            print(f"{datetime.now():%H:%M:%S} printer quiet for {QUIET_PUSHALL_SEC} s, asking for full state")
+            client.publish(f"device/{serial}/request",
+                           json.dumps({"pushing": {"sequence_id": "0", "command": "pushall"}}))
+        elif action == "reconnect":
+            print(f"{datetime.now():%H:%M:%S} no printer data for {int(st.quiet_sec() // 60)} min, reconnecting")
+            st.on_disconnect()
+            try:
+                client.disconnect()   # loop_forever returns, mqtt_loop reconnects
+            except Exception as e:
+                print(f"{datetime.now():%H:%M:%S} disconnect: {e}")
 
     bot.set_commands(L("viewer_menu"))                # everyone else: view-only menu
     bot.set_commands(L("menu"), tgc["chat_id"])       # the owner: full menu
@@ -1609,6 +1995,7 @@ def run():
                     bot.send_document(img["document"], img["filename"], reply, cid)
                 elif img:
                     bot.send_photo(img, reply, cid)
+                    send(camera.worked(), owner_only=True)
                 else:
                     bot.send(reply, cid)
                 first = re.sub(r"<[^>]+>", "", reply.splitlines()[0]) if reply else ""
@@ -1616,8 +2003,8 @@ def run():
                 print(f"{datetime.now():%H:%M:%S} command {text.split()[0]}{who} → {first}")
             send(st.tick())
             send_auto_photo()
+            watch()
     except KeyboardInterrupt:
-        client.loop_stop()
         client.disconnect()
 
 

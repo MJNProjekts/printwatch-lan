@@ -12,3 +12,4 @@ __pycache__/
 # Printer videos (tests, downloads)
 *.avi
 *.mp4
+timelapse_seen.json

@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.2-beta (2026-12-07)
+
+### Fixed
+- **The monitor could go silent during a print.** A corrupt network packet crashed the MQTT
+  library's thread (`struct.error: bad char in struct format`); the bot kept answering `/status`
+  with frozen values and the finish message never came. Now:
+  - PrintWatch runs the MQTT loop itself and reconnects when the library crashes.
+  - Watchdog: no printer report for 90 s → it asks for the full state; nothing for 3 min →
+    it rebuilds the connection. The "unreachable" message still comes after 5 min.
+  - `/status` warns when its data is more than 2 minutes old.
+- Failed automatic photos showed up only in the terminal (one night the camera refused for
+  7 hours and nobody knew). After 2 failures in a row the owner now gets one message
+  ("📷 The camera is not answering since 20:59…") and one more when it works again.
+- `/photo`: if the camera drops the connection (`Connection reset by peer`), PrintWatch tries
+  once more after 3 s. If it fails again, the message explains that the P1S camera serves one
+  viewer at a time (close the camera view in Bambu Studio / Orca / Handy).
+
+## 0.4.1-beta (2026-11-30)
+
+### Added
+- **Planned pauses** ("Add pause" in Orca Slicer / Bambu Studio): PrintWatch reads the print file
+  from the SD card when a print starts and shows the next pause with its time in the first-layer
+  message and in `/status`, plus a reminder 5 minutes before. Tested on a real print: pause predicted
+  at 20:21, came at 20:21. View-only users get these messages too.
+- `tools/find_pauses.py` and `tools/find_video.py` helper scripts.
+
+### Changed
+- Auto photos for prints over 2 h: every 5 % of progress instead of every 15 min,
+  so a long print gets about 20 photos however long it runs.
+- A planned pause (code 0300 8013) is reported as "Planned pause (from the slicer)", not as an error.
+- Pause code 0300 8004 now says "filament ran out or the spool is stuck".
+
+### Fixed
+- `/timelapse` could send an old video: the printer clock is not synced in LAN-only mode and jumps
+  back after a power cut, so the dates in video names can't be used to find the newest one.
+  PrintWatch now remembers when it first saw each video (by the computer clock, in
+  `timelapse_seen.json`) and which print it belongs to. The print name in the caption is only shown
+  for the video that really belongs to that print.
+
 ## 0.4.0-beta (2026-11-08)
 
 ### Added

@@ -4,7 +4,7 @@
 No Bambu cloud, no Home Assistant, no port forwarding. Your computer talks to the printer on your
 local network and sends messages to *your own* Telegram bot.
 
-> **Status: public beta (v0.4.0-beta).** Tested on a Bambu Lab **P1S** in LAN-only mode.
+> **Status: public beta (v0.4.2-beta).** Tested on a Bambu Lab **P1S** in LAN-only mode.
 > A1 / A1 mini / P1P use the same protocol and should work, but are untested. X1 series camera is not supported yet.
 > Reports from other models are very welcome.
 
@@ -34,10 +34,11 @@ Only your computer needs internet access. The printer never talks to any cloud.
 | ▶️ | Print started (file name, layer count) |
 | 1️⃣ | First layer done, with expected finish time (optional) |
 | ⏸ | Paused, with the printer's error code (e.g. filament runout) |
+| ⏰ | Planned pause ("Add pause" in the slicer) coming in 5 min |
 | ▶️ | Resumed |
 | ❌ | Failed / stopped, with error code |
 | ✅ | Finished, with total duration |
-| 📷 | Automatic photos: at the first layer, then every 15 min (prints over 2 h) or every 10 % (shorter prints), and on pause, failure and finish |
+| 📷 | Automatic photos: at the first layer, then every 5 % (prints over 2 h) or every 10 % (shorter prints), and on pause, failure and finish |
 | 📡 | Printer unreachable for 5 min *during a print* |
 
 **Timelapse in LAN-only mode:** Bambu Studio can't browse the SD card in LAN-only mode, but PrintWatch can. Tick *Timelapse* when sending a print (SD card required), then send `/timelapse` after the print. Bambu records MJPEG `.avi`, which macOS and Telegram can't play, so PrintWatch converts it to MP4 (installed with `requirements.txt` via `imageio-ffmpeg`). `python printwatch.py --files` lists the card in the terminal.
@@ -72,6 +73,22 @@ Filament: PETG
 Wi-Fi: -57dBm
 Light: on
 ```
+
+## Planned pauses
+
+If you add a pause in Orca Slicer or Bambu Studio (e.g. to insert magnets or nuts), PrintWatch reads
+the print file from the SD card when the print starts and tells you when the pause will come:
+
+```
+1️⃣ First layer done: keychain
+Remaining: 3 h 20 min → done ~23:02
+⏸ Planned pause: layer 17 → ~20:21 (in 45 min)
+```
+
+- `/status` shows the next pause, and you get a **reminder 5 minutes before** it.
+- When the printer stops there, the message says "Planned pause (from the slicer)" instead of an error code.
+- The time comes from the printer's remaining-time estimate, not from the printer clock (which is
+  wrong in LAN-only mode), so it is as accurate as the finish time.
 
 ## View-only users (family, friends, a group)
 
@@ -193,6 +210,12 @@ python -m unittest discover -s tests -v
 ```
 
 The printer logic (`PrinterState`, `CommandHandler`) is pure Python and fully testable without a printer.
+
+## Tools
+
+- `tools/find_pauses.py`: shows the planned pauses of the print that is running now.
+- `tools/find_video.py <name>`: finds the timelapse video of a print by its file name, even when the
+  printer clock is wrong. Run both in the folder with your `config.json`.
 
 ## Help wanted: AMS owners and other models
 
